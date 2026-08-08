@@ -1,61 +1,33 @@
-import React, { useState, useEffect } from 'react'
-import { Link } from 'react-router-dom'
-import axios from 'axios'
+import React, { useEffect, useState } from 'react'
+import { request } from '../api'
 
-function Dashboard({ token, apiBase }) {
-  const [stats, setStats] = useState({ status: 'Online', mode: 'Real', version: '14.0.0' })
-  const [loading, setLoading] = useState(true)
+export default function Dashboard({ token }) {
+  const [health, setHealth] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    async function refresh() {
+      try {
+        const result = await request('/health')
+        await request('/api/attacks?limit=1', { token })
+        if (active) setHealth(result)
+      } catch (err) {
+        if (active) setError(err.message)
+      }
+    }
+    refresh()
+    return () => { active = false }
+  }, [token])
 
-  useEffect(() => { fetchStats() }, [])
-
-  const fetchStats = async () => {
-    try {
-      const res = await axios.get(`${apiBase}/health`)
-      setStats({ ...stats, ...res.data })
-    } catch (e) {}
-    setLoading(false)
-  }
-
-  return (
-    <div className="container">
-      <nav className="nav">
-        <Link to="/" className="active">Dashboard</Link>
-        <Link to="/attacks">Attack Manager</Link>
-      </nav>
-
+  return <>
+    <small>LOCAL SERVICE</small>
+    <h1>Dashboard</h1>
+    {error ? <p role="alert">{error}</p> : !health ? <p>Checking service…</p> :
       <div className="grid">
-        <div className="card metric">
-          <div className="metric-value" style={{color:'#22c55e'}}>●</div>
-          <div className="metric-label">System Status: {stats.status}</div>
-        </div>
-        <div className="card metric">
-          <div className="metric-value">{stats.mode || 'Real'}</div>
-          <div className="metric-label">Mode</div>
-        </div>
-        <div className="card metric">
-          <div className="metric-value">{stats.version || '14.0.0'}</div>
-          <div className="metric-label">Version</div>
-        </div>
-        <div className="card metric">
-          <div className="metric-value">9</div>
-          <div className="metric-label">Active Tools</div>
-        </div>
-      </div>
-
-      <div className="card">
-        <h2>🚀 Quick Start</h2>
-        <p style={{color:'#94a3b8', marginBottom:'16px'}}>
-          This is the REAL tool execution dashboard. Training is done locally via Docker.
-        </p>
-        <code>
-          docker build -t cyber-rl .<br/>
-          docker run -it --network=host \\<br/>
-          &nbsp;&nbsp;python use_tool.py --target http://host.docker.internal:3000 \\<br/>
-          &nbsp;&nbsp;--train --episodes 2000 --explicit-auth
-        </code>
-      </div>
-    </div>
-  )
+        {['status', 'mode', 'version'].map(name => <section className="card" key={name}>
+          <small>{name.toUpperCase()}</small><h2>{health[name]}</h2>
+        </section>)}
+      </div>}
+    <p>Save and archive private notes in Records. No background scans or measurements run here.</p>
+  </>
 }
-
-export default Dashboard

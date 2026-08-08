@@ -1,77 +1,51 @@
-import React, { useState, useEffect } from 'react'
-import { Link } from 'react-router-dom'
-import axios from 'axios'
+import React, { useEffect, useState } from 'react'
+import { request } from '../api'
 
-function AttackManager({ token, apiBase }) {
-  const [target, setTarget] = useState('http://host.docker.internal:3000')
-  const [auth, setAuth] = useState(false)
-  const [attacks, setAttacks] = useState([])
-  const [message, setMessage] = useState('')
-  const [loading, setLoading] = useState(false)
+export default function Records({ token }) {
+  const [rows, setRows] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    let active = true
+    request('/api/attacks', { token })
+      .then(result => { if (active) setRows(result.attacks) })
+      .catch(err => { if (active) setError(err.message) })
+    return () => { active = false }
+  }, [token, revision])
 
-  const headers = { Authorization: `Bearer ${token}` }
-
-  useEffect(() => { fetchAttacks() }, [])
-
-  const fetchAttacks = async () => {
+  async function change(id, form) {
+    setBusy(true)
+    setError('')
     try {
-      const res = await axios.get(`${apiBase}/api/attacks?limit=10`, { headers })
-      setAttacks(res.data.attacks || [])
-    } catch (e) {}
-  }
-
-  const createAttack = async () => {
-    if (!auth) { setMessage('You must confirm authorization!'); return }
-    setLoading(true); setMessage('')
-    try {
-      const res = await axios.post(`${apiBase}/api/attacks`, {
-        target_url: target, attack_mode: 'reconnaissance', aggression_level: 5
-      }, { headers })
-      setMessage(`Attack created: ${res.data.attack_id}`)
-      fetchAttacks()
+      if (id) await request('/api/attacks/' + id, { method: 'DELETE', token })
+      else {
+        const target_url = new FormData(form).get('label')
+        await request('/api/attacks', { method: 'POST', token, body: { target_url } })
+        form.reset()
+      }
+      setRevision(v => v + 1)
     } catch (err) {
-      setMessage(err.response?.data?.error || 'Failed')
+      setError(err.message)
+    } finally {
+      setBusy(false)
     }
-    setLoading(false)
   }
 
-  return (
-    <div className="container">
-      <nav className="nav">
-        <Link to="/">Dashboard</Link>
-        <Link to="/attacks" className="active">Attack Manager</Link>
-      </nav>
-
-      <div className="grid">
-        <div className="card">
-          <h2>▶ New Assessment</h2>
-          <input type="text" value={target} onChange={e => setTarget(e.target.value)} placeholder="Target URL" />
-          <label>
-            <input type="checkbox" checked={auth} onChange={e => setAuth(e.target.checked)} />
-            I have written authorization to test this target
-          </label>
-          <button className="btn" onClick={createAttack} disabled={loading}>
-            {loading ? 'Creating...' : 'Start Assessment'}
-          </button>
-          {message && <p className={message.includes('created') ? 'success' : 'error'}>{message}</p>}
-        </div>
-
-        <div className="card">
-          <h2>📋 Recent Assessments</h2>
-          {attacks.length === 0 ? (
-            <p style={{color:'#64748b'}}>No assessments yet</p>
-          ) : (
-            attacks.map(a => (
-              <div key={a.id} style={{padding:'12px', borderBottom:'1px solid #334155', display:'flex', justifyContent:'space-between'}}>
-                <span>{a.target_url}</span>
-                <span style={{color: a.status === 'running' ? '#22c55e' : '#94a3b8'}}>{a.status}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    </div>
-  )
+  return <>
+    <small>PRIVATE WORKSPACE</small>
+    <h1>Records</h1>
+    <form className="card" onSubmit={event => { event.preventDefault(); change(null, event.currentTarget) }}>
+      <label>Record label<input name="label" maxLength={512} required /></label>
+      <button disabled={busy}>Save record</button>
+    </form>
+    {error && <p role="alert">{error}</p>}
+    <h2>Latest 50 records</h2>
+    {rows?.length === 0 && <p>No records yet</p>}
+    {rows?.map(row => <article key={row.id}>
+      <span>{row.target_url}</span>
+      {row.status === 'stopped' ? <span>Archived</span> :
+        <button className="quiet" disabled={busy} onClick={() => change(row.id)}>Archive</button>}
+    </article>)}
+  </>
 }
-
-export default AttackManager

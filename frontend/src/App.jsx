@@ -1,40 +1,47 @@
 import React, { useState } from 'react'
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, NavLink } from 'react-router-dom'
+import { request } from './api'
 import Login from './components/Login'
 import Dashboard from './components/Dashboard'
-import AttackManager from './components/AttackManager'
+import Records from './components/AttackManager'
 import './App.css'
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000'
+export default function App() {
+  const [token, setToken] = useState(sessionStorage.getItem('token'))
+  const [notice, setNotice] = useState('')
 
-function App() {
-  const [token, setToken] = useState(localStorage.getItem('token'))
-
-  const handleLogin = (newToken) => {
-    localStorage.setItem('token', newToken)
-    setToken(newToken)
+  function signIn(value) {
+    setNotice('')
+    sessionStorage.setItem('token', value)
+    setToken(value)
   }
 
-  const handleLogout = () => {
-    localStorage.removeItem('token')
+  async function logout() {
+    try {
+      await request('/api/auth/logout', { token, method: 'POST' })
+    } catch {
+      setNotice('Signed out locally. Server revocation could not be confirmed.')
+    }
+    sessionStorage.removeItem('token')
     setToken(null)
   }
 
-  return (
-    <Router>
-      <div className="app">
-        <header className="header">
-          <h1>🔐 CyberResilience RL v14</h1>
-          {token && <button onClick={handleLogout} className="logout-btn">Logout</button>}
-        </header>
-        <Routes>
-          <Route path="/login" element={!token ? <Login onLogin={handleLogin} apiBase={API_BASE} /> : <Navigate to="/" />} />
-          <Route path="/" element={token ? <Dashboard token={token} apiBase={API_BASE} /> : <Navigate to="/login" />} />
-          <Route path="/attacks" element={token ? <AttackManager token={token} apiBase={API_BASE} /> : <Navigate to="/login" />} />
-        </Routes>
-      </div>
-    </Router>
-  )
+  return <BrowserRouter>
+    <header>
+      <div className="brand">CyberResilience</div>
+      {token && <>
+        <nav><NavLink to="/">Dashboard</NavLink><NavLink to="/attacks">Records</NavLink></nav>
+        <button className="quiet" onClick={logout}>Logout</button>
+      </>}
+    </header>
+    <main>
+      {notice && <p role="alert">{notice}</p>}
+      <Routes>
+        <Route path="/login" element={token ? <Navigate replace to="/" /> : <Login onLogin={signIn} />} />
+        <Route path="/" element={token ? <Dashboard token={token} /> : <Navigate replace to="/login" />} />
+        <Route path="/attacks" element={token ? <Records token={token} /> : <Navigate replace to="/login" />} />
+        <Route path="*" element={<Navigate replace to="/" />} />
+      </Routes>
+    </main>
+  </BrowserRouter>
 }
-
-export default App

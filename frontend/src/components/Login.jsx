@@ -1,83 +1,55 @@
 import React, { useState } from 'react'
-import axios from 'axios'
+import { request } from '../api'
 
-function Login({ onLogin, apiBase }) {
+export default function Login({ onLogin }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [otp, setOtp] = useState('')
-  const [userId, setUserId] = useState('')
-  const [step, setStep] = useState('login')
+  const [secret, setSecret] = useState('')
+  const [challenge, setChallenge] = useState('')
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
 
-  const handleRegister = async (e) => {
-    e.preventDefault()
-    setLoading(true); setError('')
+  async function submit(event) {
+    event.preventDefault()
+    const action = event.nativeEvent.submitter?.value || (challenge ? 'verify-otp' : 'login')
+    const body = Object.fromEntries(new FormData(event.currentTarget))
+    if (challenge) body.challenge = challenge
+    setError('')
+    setBusy(true)
     try {
-      await axios.post(`${apiBase}/api/auth/register`, { email, password })
-      setError('Registered! Now login.')
+      const result = await request('/api/auth/' + action, { method: 'POST', body })
+      if (action === 'register') setSecret(result.totp_secret)
+      if (action === 'login') {
+        setSecret('')
+        setChallenge(result.challenge)
+      }
+      if (action === 'verify-otp') onLogin(result.token)
     } catch (err) {
-      setError(err.response?.data?.error || 'Registration failed')
+      setError(err.message)
+    } finally {
+      setBusy(false)
     }
-    setLoading(false)
   }
 
-  const handleLogin = async (e) => {
-    e.preventDefault()
-    setLoading(true); setError('')
-    try {
-      const res = await axios.post(`${apiBase}/api/auth/login`, { email, password })
-      setUserId(res.data.user_id)
-      setStep('otp')
-      setError(`OTP sent: ${res.data.otp}`)
-    } catch (err) {
-      setError(err.response?.data?.error || 'Login failed')
-    }
-    setLoading(false)
-  }
-
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault()
-    setLoading(true); setError('')
-    try {
-      const res = await axios.post(`${apiBase}/api/auth/verify-otp`, { user_id: userId, otp })
-      onLogin(res.data.token)
-    } catch (err) {
-      setError(err.response?.data?.error || 'OTP verification failed')
-    }
-    setLoading(false)
-  }
-
-  return (
-    <div className="container" style={{ maxWidth: '400px', marginTop: '80px' }}>
-      <div className="card">
-        <h2>🔐 {step === 'login' ? 'Login' : 'Verify OTP'}</h2>
-        {step === 'login' ? (
-          <form onSubmit={handleLogin}>
-            <input type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} required />
-            <input type="password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} required />
-            <button type="submit" className="btn" disabled={loading}>
-              {loading ? 'Sending OTP...' : 'Login'}
-            </button>
-            <button type="button" className="btn" onClick={handleRegister} disabled={loading} style={{background:'#3b82f6'}}>
-              Register
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={handleVerifyOtp}>
-            <input type="text" placeholder="Enter OTP" value={otp} onChange={e => setOtp(e.target.value)} required />
-            <button type="submit" className="btn" disabled={loading}>
-              {loading ? 'Verifying...' : 'Verify OTP'}
-            </button>
-            <button type="button" className="btn" onClick={() => setStep('login')} style={{background:'#64748b'}}>
-              Back
-            </button>
-          </form>
-        )}
-        {error && <p className={error.includes('sent') || error.includes('Registered') ? 'success' : 'error'}>{error}</p>}
-      </div>
-    </div>
-  )
+  return <section className="login card">
+    <small>PRIVATE RECORDS</small>
+    <h1>{challenge ? 'Verify your identity' : 'Account access'}</h1>
+    <form onSubmit={submit} key={challenge}>
+      {challenge ? <>
+        <label>Authenticator code<input name="otp" inputMode="numeric" pattern="[0-9]{6}" required autoComplete="one-time-code" /></label>
+        <button disabled={busy} value="verify-otp">Verify OTP</button>
+        <button disabled={busy} className="quiet" type="button" onClick={() => { setError(''); setChallenge('') }}>Back</button>
+      </> : <>
+        <label>Email<input name="email" value={email} onChange={e => setEmail(e.target.value)} type="email" autoComplete="username" required maxLength={254} /></label>
+        <label>Password<input name="password" value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" required minLength={12} maxLength={256} /></label>
+        <p>Use 12–256 characters. Registration requires an authenticator app.</p>
+        {secret && <aside>Add this setup key to your authenticator before login. It appears only once.
+          <code data-testid="secret">{secret}</code>
+        </aside>}
+        <button disabled={busy} value="login">Login</button>
+        <button disabled={busy || !!secret} className="quiet" value="register">Register</button>
+      </>}
+    </form>
+    {error && <p role="alert">{error}</p>}
+  </section>
 }
-
-export default Login

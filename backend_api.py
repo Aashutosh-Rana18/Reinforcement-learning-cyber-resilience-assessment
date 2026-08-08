@@ -82,7 +82,8 @@ def require_auth(view):
 
 @api.get("/")
 def index():
-    if request.accept_mimetypes.best == "text/html" and (UI / "index.html").exists():
+    preferred = request.accept_mimetypes.best_match(["application/json", "text/html"])
+    if preferred == "text/html" and (UI / "index.html").exists():
         return frontend()
     return jsonify(**INFO, status="online")
 
