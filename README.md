@@ -2,6 +2,10 @@
 
 The local application stores private assessment notes and shows service health. A label is plain text. Saving one never contacts a target. The repository also contains an older reinforcement learning experiment. The web service has no execution worker, trained model or verified training results.
 
+![Dashboard from a local session](docs/dashboard.png)
+
+[Account access](docs/login.png) · [Mobile records view](docs/records.png) · [Streamlit monitor](docs/health.png)
+
 ## Run locally
 
 Use Python 3.14, Node.js 24 or 26, npm and Git. The commands below use PowerShell on Windows. On macOS or Linux use `python3.14` to create the environment and replace `.venv\Scripts\python.exe` with `.venv/bin/python`. The first install requires internet access.
