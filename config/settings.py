@@ -34,5 +34,5 @@ WORDLIST_DIR = os.path.join(os.path.dirname(__file__), "..", "wordlists")
 
 API_PORT = int(os.getenv("API_PORT", "5000"))
 API_HOST = os.getenv("API_HOST", "0.0.0.0")
-SECRET_KEY = os.getenv("SECRET_KEY", "cyber-resilience-secret-key-2024")
-JWT_SECRET = os.getenv("JWT_SECRET", "jwt-secret-key-2024")
+SECRET_KEY = os.getenv("SECRET_KEY")
+JWT_SECRET = os.getenv("JWT_SECRET")

@@ -1,250 +1,288 @@
-#!/usr/bin/env python3
-"""CyberResilience RL - Backend API with JWT + OTP + SocketIO (Eventlet)"""
-import os, sys, uuid, json, hashlib, secrets, logging
-from datetime import datetime, timedelta
+"""Local account and record service. No tool execution or target networking."""
+import os
+import re
+import secrets
+import sqlite3
+import time
+from datetime import datetime, timezone
 from functools import wraps
-from typing import Dict, Any, Optional
+from pathlib import Path
 
-from flask import Flask, request, jsonify
-from flask_cors import CORS
-from flask_socketio import SocketIO, emit
+import jwt
+import pyotp
+from dotenv import load_dotenv
+from flask import Blueprint, Flask, abort, current_app, g, jsonify, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from flask_socketio import SocketIO, emit
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from records_store import close_database, database
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
-logger = logging.getLogger(__name__)
+load_dotenv()
+UI = Path(__file__).parent / "frontend" / "dist"
+INFO = {"service": "CyberResilience", "mode": "records", "version": "14.0.3"}
+socketio = SocketIO(async_mode="threading")
+api = Blueprint("api", __name__)
 
-app = Flask(__name__)
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', secrets.token_hex(32))
-app.config['JWT_SECRET'] = os.getenv('JWT_SECRET', secrets.token_hex(32))
 
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+def now():
+    return datetime.now(timezone.utc).isoformat()
 
-# FIX: Use eventlet async_mode (stable on Render)
-socketio = SocketIO(app, async_mode='eventlet', cors_allowed_origins="*")
 
-limiter = Limiter(app=app, key_func=get_remote_address, default_limits=["200 per day", "50 per hour"])
+def failure(message, code):
+    return jsonify(success=False, error=message), code
 
-_db = {"users": {}, "attacks": {}, "otp_codes": {}, "sessions": {}, "logs": []}
 
-# ===================== AUTH & OTP =====================
-def generate_otp(length=6):
-    return ''.join([str(secrets.randbelow(10)) for _ in range(length)])
+def data():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400, "Send a JSON object")
+    return body
 
-def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
 
-def create_jwt_token(user_id: str) -> str:
-    import base64
-    payload = {
-        "user_id": user_id,
-        "exp": (datetime.utcnow() + timedelta(hours=24)).isoformat(),
-        "iat": datetime.utcnow().isoformat()
-    }
-    encoded = base64.b64encode(json.dumps(payload).encode()).decode()
-    signature = hashlib.sha256(f"{encoded}.{app.config['JWT_SECRET']}".encode()).hexdigest()
-    return f"{encoded}.{signature}"
+def text(value, maximum):
+    if not isinstance(value, str) or not 1 <= len(value) <= maximum:
+        abort(400, "Invalid field length or type")
+    if not value.isprintable() or not value.strip():
+        abort(400, "Invalid text")
+    return value
 
-def verify_token(token: str) -> Optional[Dict]:
-    try:
-        import base64
-        encoded, signature = token.split('.')
-        expected = hashlib.sha256(f"{encoded}.{app.config['JWT_SECRET']}".encode()).hexdigest()
-        if signature != expected:
-            return None
-        payload = json.loads(base64.b64decode(encoded.encode()).decode())
-        if datetime.utcnow() > datetime.fromisoformat(payload["exp"]):
-            return None
-        return payload
-    except Exception:
-        return None
 
-def require_auth(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        token = request.headers.get('Authorization', '').replace('Bearer ', '')
-        if not token:
-            return jsonify({"success": False, "error": "Missing token"}), 401
-        payload = verify_token(token)
-        if not payload:
-            return jsonify({"success": False, "error": "Invalid or expired token"}), 401
-        request.user_id = payload["user_id"]
-        return f(*args, **kwargs)
-    return decorated
+def credentials():
+    fields = data()
+    email = text(fields.get("email"), 254).strip().casefold()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
+        abort(400, "Invalid email")
+    return email, text(fields.get("password"), 256)
 
-# ===================== HEALTH =====================
-@app.route('/')
+
+def require_auth(view):
+    @wraps(view)
+    def authenticated(*args, **kwargs):
+        token = request.headers.get("Authorization", "")
+        if not token.startswith("Bearer "):
+            abort(401)
+        try:
+            claims = jwt.decode(token[7:], current_app.config["JWT_SECRET"], algorithms=["HS256"],
+                                options={"require": ["sub", "exp", "iat", "jti"]})
+        except jwt.InvalidTokenError:
+            abort(401)
+        g.user, g.session_id = claims["sub"], claims["jti"]
+        row = database().execute(
+            "SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires>?",
+            (g.session_id, g.user, time.time())
+        ).fetchone()
+        if row is None:
+            abort(401)
+        return view(*args, **kwargs)
+    return authenticated
+
+
+@api.get("/")
 def index():
-    return jsonify({"service": "CyberResilience RL API", "version": "14.0.3", "mode": "real", "status": "online"})
+    if request.accept_mimetypes.best == "text/html" and (UI / "index.html").exists():
+        return frontend()
+    return jsonify(**INFO, status="online")
 
-@app.route('/health')
-def health_check():
-    return jsonify({"status": "healthy", "timestamp": datetime.utcnow().isoformat(), "version": "14.0.3"})
 
-# ===================== AUTH ROUTES =====================
-@app.route('/api/auth/register', methods=['POST'])
+@api.get("/health")
+def health():
+    database().execute("SELECT 1 FROM users LIMIT 1")
+    return jsonify(**INFO, status="healthy", timestamp=now())
+
+
+@api.get("/login")
+@api.get("/attacks")
+def frontend():
+    return current_app.send_static_file("index.html")
+
+
+@api.post("/api/auth/register")
 def register():
-    data = request.json or {}
-    email, password = data.get('email'), data.get('password')
-    if not email or not password:
-        return jsonify({"success": False, "error": "Email and password required"}), 400
-    if email in _db["users"]:
-        return jsonify({"success": False, "error": "User already exists"}), 409
-    user_id = str(uuid.uuid4())
-    _db["users"][email] = {
-        "id": user_id, "email": email,
-        "password_hash": hash_password(password),
-        "created_at": datetime.utcnow().isoformat(),
-        "verified": False
-    }
-    return jsonify({"success": True, "user_id": user_id, "message": "Registration successful"})
+    email, password = credentials()
+    if len(password) < 12:
+        abort(400, "Use at least 12 characters")
+    uid = secrets.token_hex(16)
+    secret = pyotp.random_base32()
+    try:
+        with database() as db:
+            db.execute("INSERT INTO users(id,email,password_hash,secret) VALUES(?,?,?,?)",
+                       (uid, email, generate_password_hash(password), secret))
+    except sqlite3.IntegrityError:
+        return failure("Account already exists", 409)
+    return jsonify(success=True, user_id=uid, totp_secret=secret), 201
 
-@app.route('/api/auth/login', methods=['POST'])
+
+@api.post("/api/auth/login")
 def login():
-    data = request.json or {}
-    email, password = data.get('email'), data.get('password')
-    user = _db["users"].get(email)
-    if not user or user["password_hash"] != hash_password(password):
-        return jsonify({"success": False, "error": "Invalid credentials"}), 401
-    otp = generate_otp()
-    _db["otp_codes"][user["id"]] = {
-        "code": otp,
-        "expires": (datetime.utcnow() + timedelta(minutes=5)).isoformat()
-    }
-    logger.info(f"OTP for {email}: {otp}")
-    return jsonify({"success": True, "message": "OTP sent", "user_id": user["id"], "otp": otp})
+    email, password = credentials()
+    with database() as db:
+        user = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        if not user or not check_password_hash(user["password_hash"], password):
+            return failure("Invalid credentials", 401)
+        challenge = secrets.token_urlsafe(32)
+        db.execute("UPDATE users SET challenge=?, deadline=?, attempts=0 WHERE id=?",
+                   (challenge, int(time.time())+300, user["id"]))
+    return jsonify(success=True, challenge=challenge)
 
-@app.route('/api/auth/verify-otp', methods=['POST'])
+
+@api.post("/api/auth/verify-otp")
 def verify_otp():
-    data = request.json or {}
-    user_id, otp = data.get('user_id'), data.get('otp')
-    otp_data = _db["otp_codes"].get(user_id)
-    if not otp_data:
-        return jsonify({"success": False, "error": "OTP not found"}), 400
-    if datetime.utcnow() > datetime.fromisoformat(otp_data["expires"]):
-        return jsonify({"success": False, "error": "OTP expired"}), 400
-    if otp_data["code"] != otp:
-        return jsonify({"success": False, "error": "Invalid OTP"}), 400
-    token = create_jwt_token(user_id)
-    del _db["otp_codes"][user_id]
-    return jsonify({"success": True, "token": token, "message": "Login successful"})
+    body = data()
+    challenge = text(body.get("challenge"), 64)
+    otp = text(body.get("otp"), 6)
+    if not re.fullmatch("[0-9]{6}", otp):
+        abort(400, "Enter six digits")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        timestamp = int(time.time())
+        user = db.execute("SELECT * FROM users WHERE challenge=? AND deadline>? AND attempts<5",
+                          (challenge, timestamp)).fetchone()
+        if not user:
+            return failure("Invalid or expired challenge", 401)
+        totp = pyotp.TOTP(user["secret"])
+        period = timestamp // totp.interval
+        matched = next((step for step in (period, period-1)
+                        if step > user["last_period"] and
+                        secrets.compare_digest(totp.at(step*totp.interval), otp)), None)
+        if matched is None:
+            db.execute("UPDATE users SET attempts=attempts+1 WHERE id=?", (user["id"],))
+            return failure("Invalid or reused code", 401)
+        db.execute("UPDATE users SET challenge=NULL,last_period=? WHERE id=?", (matched,user["id"]))
+        claims = {"sub": user["id"], "jti": secrets.token_hex(16),
+                  "iat": timestamp, "exp": timestamp+3600}
+        db.execute("DELETE FROM sessions WHERE expires<=?", (timestamp,))
+        db.execute("INSERT INTO sessions VALUES(?,?,?)", (claims["jti"], user["id"], claims["exp"]))
+        token = jwt.encode(claims, current_app.config["JWT_SECRET"], algorithm="HS256")
+    return jsonify(success=True, token=token)
 
-# ===================== ATTACK MANAGEMENT =====================
-@app.route('/api/attacks', methods=['POST'])
+
+@api.post("/api/auth/logout")
 @require_auth
-def create_attack():
-    data = request.json or {}
-    attack_id = str(uuid.uuid4())
-    attack = {
-        "id": attack_id, "target_url": data.get('target_url'),
-        "attack_mode": data.get('attack_mode', 'reconnaissance'),
-        "aggression_level": data.get('aggression_level', 5),
-        "timeout_seconds": data.get('timeout_seconds', 600),
-        "status": "created", "created_at": datetime.utcnow().isoformat(),
-        "started_at": None, "completed_at": None,
-        "vulnerabilities_found": 0, "critical_vulns": 0, "high_vulns": 0,
-        "user_id": request.user_id, "metadata": {}
-    }
-    _db["attacks"][attack_id] = attack
-    logger.info(f"Attack created: {attack_id}")
-    socketio.emit('attack_created', {"attack_id": attack_id, "status": "created"})
-    return jsonify({"success": True, "attack_id": attack_id}), 201
+def logout():
+    with database() as db:
+        db.execute("DELETE FROM sessions WHERE id=?", (g.session_id,))
+    return jsonify(success=True)
 
-@app.route('/api/attacks', methods=['GET'])
+
+@api.post("/api/attacks")
 @require_auth
-def list_attacks():
-    limit = request.args.get('limit', 50, type=int)
-    attacks = list(_db["attacks"].values())[-limit:]
-    return jsonify({"success": True, "attacks": attacks})
+def create_record():
+    label = text(data().get("target_url"), 512).strip()
+    key = secrets.token_hex(16)
+    with database() as db:
+        db.execute("INSERT INTO records VALUES(?,?,?,'created',?,NULL)", (key, g.user, label, now()))
+    return jsonify(success=True, attack_id=key), 201
 
-@app.route('/api/attacks/<attack_id>', methods=['GET'])
+
+@api.get("/api/attacks")
 @require_auth
-def get_attack(attack_id):
-    attack = _db["attacks"].get(attack_id)
-    if not attack:
-        return jsonify({"success": False, "error": "Attack not found"}), 404
-    return jsonify({"success": True, "attack": attack})
+def records():
+    limit = request.args.get("limit", "50")
+    if not re.fullmatch("[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
+        abort(400, "Limit must be between 1 and 100")
+    rows = database().execute("SELECT * FROM records WHERE user_id=? ORDER BY rowid DESC LIMIT ?",
+                              (g.user, int(limit)))
+    return jsonify(success=True, attacks=[dict(row) for row in rows])
 
-@app.route('/api/attacks/<attack_id>', methods=['DELETE'])
+
+def owned(key):
+    row = database().execute("SELECT * FROM records WHERE id=? AND user_id=?", (key, g.user)).fetchone()
+    if not row:
+        abort(404)
+    return dict(row)
+
+
+@api.get("/api/attacks/<key>")
 @require_auth
-def stop_attack(attack_id):
-    attack = _db["attacks"].get(attack_id)
-    if not attack:
-        return jsonify({"success": False, "error": "Attack not found"}), 404
-    attack["status"] = "stopped"
-    attack["completed_at"] = datetime.utcnow().isoformat()
-    socketio.emit('attack_stopped', {"attack_id": attack_id})
-    return jsonify({"success": True, "message": "Attack stopped"})
+def detail(key):
+    return jsonify(success=True, attack=owned(key))
 
-@app.route('/api/attacks/<attack_id>/metrics', methods=['GET'])
+
+@api.delete("/api/attacks/<key>")
 @require_auth
-def get_metrics(attack_id):
-    attack = _db["attacks"].get(attack_id)
-    if not attack:
-        return jsonify({"success": False, "error": "Attack not found"}), 404
-    return jsonify({"success": True, "metrics": {
-        "payloads_sent": attack.get("metadata", {}).get("payloads_sent", 0),
-        "payloads_successful": attack.get("metadata", {}).get("payloads_successful", 0),
-        "success_rate": attack.get("metadata", {}).get("success_rate", 0),
-        "vulnerabilities_found": attack["vulnerabilities_found"],
-        "critical_vulns": attack["critical_vulns"],
-        "high_vulns": attack["high_vulns"],
-        "status": attack["status"]
-    }})
+def archive(key):
+    owned(key)
+    with database() as db:
+        db.execute("""UPDATE records SET status='stopped', completed_at=COALESCE(completed_at,?)
+                      WHERE id=? AND user_id=?""", (now(), key, g.user))
+    return jsonify(success=True)
 
-@app.route('/api/attacks/<attack_id>/vulnerabilities', methods=['GET'])
+
+@api.get("/api/attacks/<key>/metrics")
 @require_auth
-def get_vulnerabilities(attack_id):
-    attack = _db["attacks"].get(attack_id)
-    if not attack:
-        return jsonify({"success": False, "error": "Attack not found"}), 404
-    return jsonify({"success": True, "vulnerabilities": attack.get("metadata", {}).get("vulnerabilities", [])})
+def metrics(key):
+    record = owned(key)
+    return jsonify(success=True, metrics=None, status=record["status"])
 
-@app.route('/api/analytics/payload-effectiveness', methods=['GET'])
+
+@api.get("/api/attacks/<key>/vulnerabilities")
 @require_auth
-def payload_effectiveness():
-    return jsonify({"success": True, "effectiveness": {
-        "sql_injection": {"attempts": 150, "successes": 12, "success_rate": 8.0},
-        "xss": {"attempts": 200, "successes": 8, "success_rate": 4.0},
-        "command_injection": {"attempts": 80, "successes": 3, "success_rate": 3.75}
-    }})
+def findings(key):
+    owned(key)
+    return jsonify(success=True, vulnerabilities=None)
 
-# ===================== REAL TOOL ENDPOINTS =====================
-@app.route('/api/real/assess', methods=['POST'])
+
+@api.get("/api/analytics/payload-effectiveness")
 @require_auth
-def real_assess():
-    data = request.json or {}
-    target = data.get('target_url')
-    if not data.get('explicit_auth'):
-        return jsonify({"success": False, "error": "explicit_auth required for real tool execution"}), 403
-    attack_id = str(uuid.uuid4())
-    _db["attacks"][attack_id] = {
-        "id": attack_id, "target_url": target, "status": "running",
-        "created_at": datetime.utcnow().isoformat(), "user_id": request.user_id,
-        "metadata": {"mode": "real", "real_tools": True}
-    }
-    logger.info(f"Real assessment started: {attack_id} against {target}")
-    socketio.emit('assessment_started', {"attack_id": attack_id, "target": target})
-    return jsonify({"success": True, "attack_id": attack_id, "message": "Real assessment started"})
+def analytics():
+    return jsonify(success=True, effectiveness=None)
 
-# ===================== WEBSOCKET =====================
-@socketio.on('connect')
-def handle_connect():
-    logger.info("Client connected via SocketIO")
-    emit('status', {'message': 'Connected to CyberResilience RL', 'timestamp': datetime.utcnow().isoformat()})
 
-@socketio.on('disconnect')
-def handle_disconnect():
-    logger.info("Client disconnected")
+@api.post("/api/real/assess")
+@require_auth
+def unavailable():
+    return failure("This service only stores records", 501)
 
-@socketio.on('ping')
-def handle_ping(data):
-    emit('pong', {'message': 'pong', 'timestamp': datetime.utcnow().isoformat()})
 
-# ===================== MAIN =====================
-if __name__ == '__main__':
-    port = int(os.getenv('PORT', os.getenv('API_PORT', 5000)))
-    logger.info(f"Starting CyberResilience RL API on port {port}")
-    socketio.run(app, host='0.0.0.0', port=port)
+@socketio.on("connect")
+def connect():
+    emit("status", {"timestamp": now(), "mode": "records"})
+
+
+@socketio.on("ping")
+def ping(_data=None):
+    emit("pong", {"timestamp": now()})
+
+
+def create_app(config=None):
+    app = Flask(__name__, static_folder=str(UI), static_url_path="/ui")
+    app.config.update(
+        DATABASE=os.getenv("DATABASE") or str(Path(app.instance_path)/"records.sqlite3"),
+        JWT_SECRET=os.getenv("JWT_SECRET") or secrets.token_hex(32),
+        MAX_CONTENT_LENGTH=16384,
+    )
+    app.config.update(config or {})
+    if len(app.config["JWT_SECRET"]) < 32:
+        raise ValueError("Configure a JWT_SECRET of at least 32 characters or leave it empty")
+    app.register_blueprint(api)
+    app.teardown_appcontext(close_database)
+    Limiter(get_remote_address, app=app, default_limits=["60 per minute"], storage_uri="memory://")
+    socketio.init_app(app)
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return failure(error.description, error.code)
+
+    @app.errorhandler(sqlite3.Error)
+    @app.errorhandler(OSError)
+    def storage_error(_error):
+        return failure("Local storage unavailable", 503)
+
+    @app.after_request
+    def protect(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+        return response
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT") or os.getenv("API_PORT") or 5000)
+    app.run(host="127.0.0.1", port=port, debug=False)
