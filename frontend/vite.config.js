@@ -1,7 +1,11 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  base: command === 'build' ? '/ui/' : '/',
   plugins: [react()],
-  build: { outDir: 'dist' }
-})
+  server: {
+    host: '127.0.0.1',
+    proxy: { '/api': 'http://127.0.0.1:5000', '/health': 'http://127.0.0.1:5000' }
+  }
+}))
