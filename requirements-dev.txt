@@ -1,0 +1,7 @@
+-r requirements-web.txt
+numpy==2.5.5
+torch==2.16.0
+matplotlib==3.11.2
+pytest==9.2.0
+playwright==1.66.1
+pip-audit==2.10.1

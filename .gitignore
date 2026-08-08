@@ -1,0 +1,14 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+.venv/
+instance/
+*.db
+*.sqlite*
+*.pt
+*.pth
+frontend/dist/
+frontend/node_modules/
+frontend/.env*
+*.log
